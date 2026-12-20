@@ -70,8 +70,11 @@ var _ = Describe("Initializing a member of a multi-node etcd cluster", func() {
 		for _, lease := range leases {
 			pod := corev1.Pod{
 				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
-				ObjectMeta: metav1.ObjectMeta{Name: lease.Name, Namespace: podNamespace},
-				Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}},
+				ObjectMeta: metav1.ObjectMeta{Name: lease.Name, Namespace: podNamespace, CreationTimestamp: lease.CreationTimestamp},
+				Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+					{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(lease.CreationTimestamp.Add(2 * time.Second))},
+					{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+				}},
 			}
 			responses["/api/v1/namespaces/"+podNamespace+"/pods/"+pod.Name] = pod
 			responses["/apis/coordination.k8s.io/v1/namespaces/"+podNamespace+"/leases/"+lease.Name] = lease

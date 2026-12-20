@@ -276,7 +276,14 @@ initial-cluster: `}
 				c.leases = append(c.leases, &coordinationv1.Lease{
 					ObjectMeta: metav1.ObjectMeta{Name: memberName, Namespace: podNamespace, CreationTimestamp: metav1.NewTime(created)},
 				})
-				c.pods = append(c.pods, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: podNamespace}})
+				c.pods = append(c.pods, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: podNamespace, CreationTimestamp: metav1.NewTime(created)},
+					Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+						Type:               corev1.PodScheduled,
+						Status:             corev1.ConditionTrue,
+						LastTransitionTime: metav1.NewTime(created.Add(time.Duration(2*(i+1)) * time.Second)),
+					}}},
+				})
 			}
 			return c
 		}
@@ -308,7 +315,7 @@ initial-cluster: `}
 		}
 
 		setReady := func(pod *corev1.Pod) {
-			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
 		}
 
 		setTerminating := func(pod *corev1.Pod) {
@@ -332,6 +339,16 @@ initial-cluster: `}
 			Entry("the first and the last lease were created 2 seconds apart", func(c *cluster) {
 				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(time.Second))
 				c.leases[2].CreationTimestamp = metav1.NewTime(created.Add(2 * time.Second))
+			}, false),
+			Entry("a pod has not been scheduled yet", func(c *cluster) {
+				c.pods[0].Status.Conditions[0].Status = corev1.ConditionFalse
+				c.pods[0].Status.Conditions[0].LastTransitionTime = metav1.NewTime(created)
+			}, true),
+			Entry("the last pod was created after a pod had been scheduled", func(c *cluster) {
+				c.pods[2].CreationTimestamp = metav1.NewTime(created.Add(3 * time.Second))
+			}, false),
+			Entry("the last pod was created in the second in which a pod was scheduled", func(c *cluster) {
+				c.pods[2].CreationTimestamp = metav1.NewTime(created.Add(2 * time.Second))
 			}, false),
 			Entry("a lease has a holder", func(c *cluster) {
 				c.leases[0].Spec.HolderIdentity = ptr.To("abcdef:c1c1:Leader")

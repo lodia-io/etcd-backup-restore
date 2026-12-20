@@ -29,6 +29,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	v1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -494,7 +495,11 @@ func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet cl
 		return false
 	}
 
-	var oldestLease, newestLease *v1.Lease
+	var (
+		oldestLease, newestLease *v1.Lease
+		newestPod                *corev1.Pod
+		firstScheduled           *metav1.Time
+	)
 	for memberName := range members {
 		memberLease := &v1.Lease{}
 		if err := m.getObject(ctx, clientSet, memberName, memberLease); err != nil {
@@ -523,10 +528,26 @@ func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet cl
 			m.logger.Infof("member %s is ready, the etcd cluster is running already", memberName)
 			return false
 		}
+		if newestPod == nil || newestPod.CreationTimestamp.Before(&pod.CreationTimestamp) {
+			newestPod = pod
+		}
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionTrue &&
+				(firstScheduled == nil || condition.LastTransitionTime.Before(firstScheduled)) {
+				firstScheduled = &condition.LastTransitionTime
+			}
+		}
 	}
 
 	if gap := newestLease.CreationTimestamp.Sub(oldestLease.CreationTimestamp.Time); gap > maxMemberLeaseCreationGap {
 		m.logger.Infof("lease of member %s was created %s after the lease of member %s, the etcd cluster has been scaled up", newestLease.Name, gap, oldestLease.Name)
+		return false
+	}
+
+	// a pod reads the etcd config only once it is on a node, and with etcd-druid the last pod is created only after the config names all members.
+	// so a pod that was scheduled before the last pod was created, or in the same second, may have read a config with fewer members.
+	if !newestPod.CreationTimestamp.Before(firstScheduled) {
+		m.logger.Infof("pod %s was not created before the first pod was scheduled, the etcd cluster may have been scaled up", newestPod.Name)
 		return false
 	}
 
