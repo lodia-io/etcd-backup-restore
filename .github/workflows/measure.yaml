@@ -16,12 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: upstream
-            ref: ""
-          - name: first-version
-            ref: 5ec7902e643dbd9970bf9599cce8c7f5e46d9276
-          - name: without-pods-times
-            ref: 8bdd3843ad098a25cef39dec72e5cf6e31123daa
+          - name: final
+            ref: 20417411af0e40a9d9f8a5b5a17770a2a84d8925
     env:
       DRUID: v0.39.2
     steps:
