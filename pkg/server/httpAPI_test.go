@@ -11,31 +11,32 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gardener/etcd-backup-restore/pkg/etcdutil"
 	"github.com/gardener/etcd-backup-restore/pkg/miscellaneous"
 
 	"github.com/sirupsen/logrus"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // fakeLearnerChecker is a test double for learnerChecker.
 type fakeLearnerChecker struct {
-	err              error
-	noMemberReadyErr error
-	learnerPresent   bool
-	noMemberReady    bool
-	learnerChecked   bool
+	err            error
+	learnerPresent bool
+	bootstrapping  bool
 }
 
 func (f *fakeLearnerChecker) IsLearnerPresent(_ context.Context) (bool, error) {
-	f.learnerChecked = true
 	return f.learnerPresent, f.err
 }
 
-func (f *fakeLearnerChecker) NoMemberReady(_ context.Context) (bool, error) {
-	return f.noMemberReady, f.noMemberReadyErr
+func (f *fakeLearnerChecker) IsClusterBootstrapping(_ context.Context, _ client.Client) bool {
+	return f.bootstrapping
 }
 
 // fakeMemberLister is a test double for memberLister.
@@ -193,14 +194,14 @@ func parseInitialCluster(s string) map[string]string {
 
 func TestGetClusterState(t *testing.T) {
 	tests := []struct {
-		learnerErr         error
-		noMemberReadyErr   error
-		name               string
-		expectedState      string
-		clusterSize        int
-		learnerPresent     bool
-		noMemberReady      bool
-		expectLearnerCheck bool
+		learnerErr     error
+		name           string
+		expectedState  string
+		clusterSize    int
+		learnerPresent bool
+		bootstrapping  bool
+		walPresent     bool
+		noClientSet    bool
 	}{
 		{
 			name:          "single node always returns new",
@@ -208,62 +209,75 @@ func TestGetClusterState(t *testing.T) {
 			expectedState: miscellaneous.ClusterStateNew,
 		},
 		{
-			name:               "multi-node with learner present returns existing",
-			clusterSize:        3,
-			learnerPresent:     true,
-			expectedState:      miscellaneous.ClusterStateExisting,
-			expectLearnerCheck: true,
-		},
-		{
-			name:               "multi-node with no learner returns new",
-			clusterSize:        3,
-			learnerPresent:     false,
-			expectedState:      miscellaneous.ClusterStateNew,
-			expectLearnerCheck: true,
-		},
-		{
-			name:               "multi-node fresh bootstrap (0-to-3 scale-out) returns new",
-			clusterSize:        3,
-			learnerErr:         errors.New("context deadline exceeded"),
-			expectedState:      miscellaneous.ClusterStateNew,
-			expectLearnerCheck: true,
-		},
-		{
-			name:               "multi-node with IsLearnerPresent error defaults to new",
-			clusterSize:        3,
-			learnerPresent:     false,
-			learnerErr:         errors.New("etcd connection refused"),
-			expectedState:      miscellaneous.ClusterStateNew,
-			expectLearnerCheck: true,
-		},
-		{
-			name:           "multi-node with no member ready returns new without checking for a learner",
+			name:           "multi-node with learner present returns existing",
 			clusterSize:    3,
-			noMemberReady:  true,
 			learnerPresent: true,
+			expectedState:  miscellaneous.ClusterStateExisting,
+		},
+		{
+			name:           "multi-node with no learner returns new",
+			clusterSize:    3,
+			learnerPresent: false,
 			expectedState:  miscellaneous.ClusterStateNew,
 		},
 		{
-			name:               "multi-node with member readiness unknown checks for a learner",
-			clusterSize:        3,
-			noMemberReady:      true,
-			noMemberReadyErr:   errors.New("pods is forbidden"),
-			learnerPresent:     true,
-			expectedState:      miscellaneous.ClusterStateExisting,
-			expectLearnerCheck: true,
+			name:          "multi-node fresh bootstrap (0-to-3 scale-out) returns new",
+			clusterSize:   3,
+			learnerErr:    errors.New("context deadline exceeded"),
+			expectedState: miscellaneous.ClusterStateNew,
+		},
+		{
+			name:           "multi-node with IsLearnerPresent error defaults to new",
+			clusterSize:    3,
+			learnerPresent: false,
+			learnerErr:     errors.New("etcd connection refused"),
+			expectedState:  miscellaneous.ClusterStateNew,
+		},
+		{
+			name:           "multi-node with a WAL returns new without checking for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			walPresent:     true,
+			expectedState:  miscellaneous.ClusterStateNew,
+		},
+		{
+			name:           "multi-node that is bootstrapping returns new without checking for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			bootstrapping:  true,
+			expectedState:  miscellaneous.ClusterStateNew,
+		},
+		{
+			name:           "multi-node without a client set checks for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			bootstrapping:  true,
+			noClientSet:    true,
+			expectedState:  miscellaneous.ClusterStateExisting,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := &HTTPHandler{Logger: logrus.New().WithField("suite", "cluster state")}
-			m := &fakeLearnerChecker{learnerPresent: tt.learnerPresent, err: tt.learnerErr, noMemberReady: tt.noMemberReady, noMemberReadyErr: tt.noMemberReadyErr}
-			state := h.getClusterState(context.Background(), tt.clusterSize, m)
+			m := &fakeLearnerChecker{learnerPresent: tt.learnerPresent, bootstrapping: tt.bootstrapping, err: tt.learnerErr}
+			dataDir := t.TempDir()
+			if tt.walPresent {
+				walDir := etcdutil.WALDir(dataDir)
+				if err := os.MkdirAll(walDir, 0700); err != nil {
+					t.Fatalf("create WAL directory: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(walDir, "0000000000000000-0000000000000000.wal"), nil, 0600); err != nil {
+					t.Fatalf("write WAL: %v", err)
+				}
+			}
+			var clientSet client.Client
+			if !tt.noClientSet {
+				clientSet = fake.NewClientBuilder().Build()
+			}
+			state := h.getClusterState(context.Background(), tt.clusterSize, dataDir, m, clientSet)
 			if state != tt.expectedState {
 				t.Errorf("expected state %q, got %q", tt.expectedState, state)
-			}
-			if m.learnerChecked != tt.expectLearnerCheck {
-				t.Errorf("expected learner check %v, got %v", tt.expectLearnerCheck, m.learnerChecked)
 			}
 		})
 	}

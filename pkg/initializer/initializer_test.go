@@ -52,7 +52,6 @@ var _ = Describe("Initializing a member of a multi-node etcd cluster", func() {
 
 	// startKubernetesAPI serves the given member leases and, for each of them, the pod of the member, which is not ready.
 	startKubernetesAPI := func(leases ...*coordinationv1.Lease) {
-		pods := corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}}
 		responses := map[string]any{
 			"/api": metav1.APIVersions{Versions: []string{"v1"}},
 			"/apis": metav1.APIGroupList{Groups: []metav1.APIGroup{{
@@ -70,19 +69,13 @@ var _ = Describe("Initializing a member of a multi-node etcd cluster", func() {
 		}
 		for _, lease := range leases {
 			pod := corev1.Pod{
-				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
-				ObjectMeta: metav1.ObjectMeta{Name: lease.Name, Namespace: podNamespace, Labels: map[string]string{
-					"app.kubernetes.io/managed-by": "etcd-druid",
-					"app.kubernetes.io/part-of":    "etcd-test",
-					"app.kubernetes.io/component":  "etcd-statefulset",
-				}},
-				Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}},
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+				ObjectMeta: metav1.ObjectMeta{Name: lease.Name, Namespace: podNamespace},
+				Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}},
 			}
-			pods.Items = append(pods.Items, pod)
 			responses["/api/v1/namespaces/"+podNamespace+"/pods/"+pod.Name] = pod
 			responses["/apis/coordination.k8s.io/v1/namespaces/"+podNamespace+"/leases/"+lease.Name] = lease
 		}
-		responses["/api/v1/namespaces/"+podNamespace+"/pods"] = pods
 
 		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 			response, ok := responses[req.URL.Path]

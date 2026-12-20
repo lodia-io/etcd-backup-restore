@@ -37,7 +37,9 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/wal"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 )
 
@@ -461,7 +463,13 @@ func (h *HTTPHandler) serveConfig(rw http.ResponseWriter, req *http.Request) {
 		rw.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	state := h.getClusterState(req.Context(), clusterSize, member.NewMemberControl(h.EtcdConnectionConfig))
+	var clientSet client.Client
+	if clusterSize > 1 {
+		if clientSet, err = miscellaneous.GetKubernetesClientSetOrError(); err != nil {
+			h.Logger.Warnf("Unable to create clientset, the etcd cluster cannot be checked for bootstrapping: %v", err)
+		}
+	}
+	state := h.getClusterState(req.Context(), clusterSize, fmt.Sprint(config["data-dir"]), member.NewMemberControl(h.EtcdConnectionConfig), clientSet)
 	config["initial-cluster-state"] = state
 
 	data, err := yaml.Marshal(&config)
@@ -482,10 +490,10 @@ func (h *HTTPHandler) serveConfig(rw http.ResponseWriter, req *http.Request) {
 	h.Logger.Info("Served config for ETCD instance.")
 }
 
-// learnerChecker checks for learner presence in an etcd cluster.
+// learnerChecker checks for learner presence in an etcd cluster, and whether the cluster is bootstrapping.
 type learnerChecker interface {
 	IsLearnerPresent(context.Context) (bool, error)
-	NoMemberReady(context.Context) (bool, error)
+	IsClusterBootstrapping(context.Context, client.Client) bool
 }
 
 // memberLister lists members of an etcd cluster.
@@ -494,7 +502,7 @@ type memberLister interface {
 }
 
 // getClusterState returns the Cluster state either `new` or `existing`.
-func (h *HTTPHandler) getClusterState(ctx context.Context, clusterSize int, m learnerChecker) string {
+func (h *HTTPHandler) getClusterState(ctx context.Context, clusterSize int, dataDir string, m learnerChecker, clientSet client.Client) string {
 	if clusterSize == 1 {
 		h.Logger.Infof("The cluster size is 1. The cluster state is %v", miscellaneous.ClusterStateNew)
 		return miscellaneous.ClusterStateNew
@@ -503,10 +511,14 @@ func (h *HTTPHandler) getClusterState(ctx context.Context, clusterSize int, m le
 	// clusterSize > 1
 	// Either a multi-node bootstrap or a restoration of single member in multi-node.
 
-	if noMemberReady, err := m.NoMemberReady(ctx); err != nil {
-		h.Logger.Warnf("Unable to check whether an etcd member is ready, checking the presence of a learner: %v", err)
-	} else if noMemberReady {
-		h.Logger.Infof("No etcd member is ready to be checked for a learner. The cluster state is %v", miscellaneous.ClusterStateNew)
+	// etcd ignores the cluster state if it finds a WAL in its data directory.
+	if wal.Exist(etcdutil.WALDir(dataDir)) {
+		h.Logger.Infof("WAL is present in the data directory. The cluster state is %v", miscellaneous.ClusterStateNew)
+		return miscellaneous.ClusterStateNew
+	}
+
+	if clientSet != nil && m.IsClusterBootstrapping(ctx, clientSet) {
+		h.Logger.Infof("The cluster is bootstrapping. The cluster state is %v", miscellaneous.ClusterStateNew)
 		return miscellaneous.ClusterStateNew
 	}
 
@@ -514,8 +526,8 @@ func (h *HTTPHandler) getClusterState(ctx context.Context, clusterSize int, m le
 	// if a learner is present then return `ClusterStateExisting` because to start a learner clusterState must be 'existing'.
 	present, err := m.IsLearnerPresent(ctx)
 	if err != nil {
-		// During a fresh multi-node bootstrap, etcd is not yet running when this is called,
-		// so IsLearnerPresent will fail with a timeout. Defaulting to 'new' is safe here
+		// During a fresh multi-node bootstrap that is not recognized as such above, etcd is not yet running
+		// when this is called, so IsLearnerPresent will fail with a timeout. Defaulting to 'new' is safe here
 		// because the initializer handles the scale-up path (adding a learner) before this
 		// code is reached. Returning an error to the caller would cause a 500, deadlocking
 		// the bootstrap since etcd-wrapper never receives its config.
