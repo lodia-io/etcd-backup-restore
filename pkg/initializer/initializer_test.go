@@ -160,6 +160,18 @@ initial-advertise-peer-urls:
 		Expect(learnerPeerURLs(etcd)).To(ConsistOf("http://etcd-test-1:2380"))
 	})
 
+	It("should add a member without data back to a running cluster as a learner when its lease has a holder and no member is ready", func() {
+		etcd := startEtcd("etcd-test-0")
+		startKubernetesAPI(
+			newLease("etcd-test-0", created.Add(-time.Hour), ptr.To("abcdef:c1c1:Leader")),
+			newLease("etcd-test-1", created, ptr.To("abcdef:c1c1:Member")),
+			newLease("etcd-test-2", created, nil),
+		)
+
+		Expect(initialize(GinkgoT().TempDir(), "etcd-test-1", initialCluster, "http://"+etcd.Clients[0].Addr().String())).To(Succeed())
+		Expect(learnerPeerURLs(etcd)).To(ConsistOf("http://etcd-test-1:2380"))
+	})
+
 	It("should add a member that joins an existing cluster as a learner when no member of its own cluster is ready", func() {
 		sourceEtcd := startEtcd("source-0")
 		startKubernetesAPI(

@@ -526,9 +526,9 @@ func (h *HTTPHandler) getClusterState(ctx context.Context, clusterSize int, data
 	// if a learner is present then return `ClusterStateExisting` because to start a learner clusterState must be 'existing'.
 	present, err := m.IsLearnerPresent(ctx)
 	if err != nil {
-		// During a fresh multi-node bootstrap that is not recognized as such above, etcd is not yet running
-		// when this is called, so IsLearnerPresent will fail with a timeout. Defaulting to 'new' is safe here
-		// because the initializer handles the scale-up path (adding a learner) before this
+		// etcd may not be running yet when this is called, and IsLearnerPresent
+		// then fails with a timeout. Defaulting to 'new' relies on the initializer,
+		// which handles the scale-up path (adding a learner) before this
 		// code is reached. Returning an error to the caller would cause a 500, deadlocking
 		// the bootstrap since etcd-wrapper never receives its config.
 		h.Logger.Warnf("failed to check learner presence, defaulting cluster state to 'new': %v", err)

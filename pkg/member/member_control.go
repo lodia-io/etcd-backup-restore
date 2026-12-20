@@ -72,7 +72,7 @@ type Control interface {
 	// WasMemberInCluster checks whether current members was part of the etcd cluster or not.
 	WasMemberInCluster(context.Context, client.Client) bool
 
-	// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members are started together and for the first time since their leases were created.
+	// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members were created together and none of them is ready or has sent a heartbeat.
 	IsClusterBootstrapping(context.Context, client.Client) bool
 
 	// WasPermanentlyRemoved reports whether this member was explicitly removed
@@ -481,7 +481,7 @@ func (m *memberControl) wasMemberInStoppedCluster(ctx context.Context, clientSet
 	return true
 }
 
-// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members are started together and for the first time since their leases were created.
+// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members were created together and none of them is ready or has sent a heartbeat.
 // It returns false on every doubt: members that take an existing etcd cluster for a new one can start a second cluster beside it.
 func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet client.Client) bool {
 	m.logger.Info("Checking whether etcd cluster is bootstrapping")
@@ -551,7 +551,7 @@ func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet cl
 		return false
 	}
 
-	m.logger.Info("The members of the etcd cluster are started together and for the first time since their leases were created")
+	m.logger.Info("The etcd cluster is bootstrapping, i.e. its members were created together and none of them is ready or has sent a heartbeat")
 	return true
 }
 
