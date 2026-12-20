@@ -11,7 +11,16 @@ k() { kubectl --context kind-ebr -n "$NS" "$@"; }
 members() { k get pods -l app.kubernetes.io/name="$1" -o json; }
 ctl() { k exec ctl -- etcdctl --command-timeout=5s --dial-timeout=3s "$@"; }
 
-etcd() { # name members
+etcd() { # name members [free]: one pod per node, unless free, so that a pod can always go back to the node of its volume
+  local spread="  schedulingConstraints:
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: $1"
+  [ "${3:-}" = free ] && spread=""
   k apply -f - <<YAML
 apiVersion: druid.gardener.cloud/v1alpha1
 kind: Etcd
@@ -31,14 +40,7 @@ spec:
       requests: {cpu: 23m, memory: 128Mi}
   sharedConfig: {}
   storageCapacity: 1Gi
-  schedulingConstraints:
-    topologySpreadConstraints:
-      - maxSkew: 1
-        topologyKey: kubernetes.io/hostname
-        whenUnsatisfiable: DoNotSchedule
-        labelSelector:
-          matchLabels:
-            app.kubernetes.io/name: $1
+$spread
 YAML
 }
 
@@ -52,6 +54,15 @@ ready() { # name members seconds
   done
   say "  $1: not $2 members ready after $3 s"
   return 1
+}
+
+held() { # name: until the Lease of every member has a holder
+  local end=$((SECONDS + 120))
+  while ((SECONDS < end)); do
+    [ "$(k get lease -o json | jq --arg e "$1" '[.items[] | select(.metadata.name | test("^" + $e + "-[0-9]+$")) | select(.spec.holderIdentity != null)] | length')" = 3 ] && return 0
+    sleep 1
+  done
+  say "  $1: not every Lease has a holder after 120 s"
 }
 
 after() { # name epoch: the seconds from then until each member was ready
@@ -73,9 +84,9 @@ cluster() { # name: which cluster each member is in, and whether it has the key
   say "  $1: $(printf '%s' "$ids" | sort -u | grep -c .) cluster(s)"
 }
 
-objects() { # name: when each Lease and pod was made, and the pod's revision
+objects() { # name: when each Lease and pod was made, and when the pod was scheduled
   k get lease -o json | jq -r --arg e "$1" '.items[] | select(.metadata.name | test("^" + $e + "-[0-9]+$")) | "    lease \(.metadata.name) \(.metadata.creationTimestamp)"' | tee -a "$OUT/result.txt"
-  members "$1" | jq -r '.items[] | "    pod \(.metadata.name) \(.metadata.creationTimestamp) \(.metadata.labels["controller-revision-hash"])"' | tee -a "$OUT/result.txt"
+  members "$1" | jq -r '.items[] | "    pod \(.metadata.name) \(.metadata.creationTimestamp), scheduled \([.status.conditions[]? | select(.type == "PodScheduled" and .status == "True") | .lastTransitionTime] | first // "never")"' | tee -a "$OUT/result.txt"
 }
 
 kept() { # name step: the sidecars' logs
@@ -87,6 +98,16 @@ kept() { # name step: the sidecars' logs
   done
   k get etcd "$1" -o yaml >"$OUT/$2.etcd.yaml"
   members "$1" >"$OUT/$2.pods.json"
+}
+
+config() { # name step: how many members the config named that each member read first
+  local n log sizes=""
+  for n in 0 1 2; do
+    log=$OUT/$2.$1-$n.previous.log
+    [ -s "$log" ] || log=$OUT/$2.$1-$n.log
+    sizes+=" $(grep -h -o 'cluster size from config file [^ ]* [0-9]*' "$log" | head -1 | grep -o '[0-9]*$')"
+  done
+  say "    members named by the config that members 0, 1 and 2 read:$sizes"
 }
 
 gone() { # name: the Etcd and, once its pods are gone, its volumes
@@ -118,6 +139,7 @@ cluster fresh-3
 
 say "all three members restart at once, seconds from the deletion to each member ready"
 for i in 1 2 3; do
+  held fresh-3
   t0=$(date +%s)
   k delete pod -l app.kubernetes.io/name=fresh-3 --wait=false >/dev/null
   sleep 3
@@ -128,6 +150,7 @@ done
 cluster fresh-3
 
 say "one member of three restarts, seconds from its deletion to the member ready"
+held fresh-3
 t0=$(date +%s)
 k delete pod fresh-3-2 --wait=false >/dev/null
 sleep 3
@@ -135,6 +158,18 @@ ready fresh-3 3 400
 say "  alone: $(after fresh-3 "$t0" | tr -d ' ' | tr ',' '\n' | sort -n | tail -1)"
 kept fresh-3 alone
 cluster fresh-3
+
+say "an Etcd of three is created again over its three volumes, seconds from its creation"
+for i in 1 2; do
+  k delete etcd fresh-3 --timeout=3m >/dev/null
+  k wait pod -l app.kubernetes.io/name=fresh-3 --for=delete --timeout=3m >/dev/null 2>&1
+  etcd fresh-3 3 >/dev/null
+  ready fresh-3 3 400
+  say "  back-$i: $(after fresh-3 "$(born fresh-3)")"
+  objects fresh-3
+  kept fresh-3 "back-$i"
+  cluster fresh-3
+done
 gone fresh-3
 
 say "one member grows to three while it is ready, seconds from the edit"
@@ -151,7 +186,7 @@ gone calm
 
 say "one member grows to three while it restarts, seconds from the edit"
 for i in 1 2 3; do
-  etcd "grow-$i" 1 >/dev/null
+  etcd "grow-$i" 1 free >/dev/null
   ready "grow-$i" 1 200
   ctl --endpoints="http://grow-$i-client.$NS.svc:2379" put mark before >/dev/null
   t0=$(date +%s)
@@ -162,41 +197,44 @@ for i in 1 2 3; do
   say "  grow-$i: $(after "grow-$i" "$t0")"
   objects "grow-$i"
   kept "grow-$i" "grow-$i"
+  config "grow-$i" "grow-$i"
   cluster "grow-$i"
   gone "grow-$i"
 done
 
-say "one member grows to three as soon as its StatefulSet exists, seconds from the edit"
-for i in 1 2 3; do
-  etcd "quick-$i" 1 >/dev/null
-  until k get statefulset "quick-$i" >/dev/null 2>&1; do sleep 0.1; done
-  t0=$(date +%s)
-  grown "quick-$i" >/dev/null
-  ready "quick-$i" 3 400
-  say "  quick-$i: $(after "quick-$i" "$t0")"
-  objects "quick-$i"
-  kept "quick-$i" "quick-$i"
-  cluster "quick-$i"
-  gone "quick-$i"
-done
+say "a new Etcd of one member grows to three as soon as its StatefulSet exists, seconds from the edit"
+etcd quick 1 >/dev/null
+until k get statefulset quick >/dev/null 2>&1; do sleep 0.1; done
+t0=$(date +%s)
+grown quick >/dev/null
+ready quick 3 400
+say "  quick: $(after quick "$t0")"
+objects quick
+kept quick quick
+config quick quick
+cluster quick
+gone quick
 
-say "an Etcd is created again over the volume of its one member and grows to three at once, seconds from the edit"
-for i in 1 2 3; do
-  etcd "again-$i" 1 >/dev/null
-  ready "again-$i" 1 200
-  ctl --endpoints="http://again-$i-client.$NS.svc:2379" put mark before >/dev/null
-  k delete etcd "again-$i" --timeout=3m >/dev/null
-  k wait pod "again-$i-0" --for=delete --timeout=3m >/dev/null 2>&1
-  etcd "again-$i" 1 >/dev/null
-  until k get statefulset "again-$i" >/dev/null 2>&1; do sleep 0.1; done
+say "an Etcd is created again over the volume of its one member and grows to three a moment later, seconds from the edit"
+for pause in 0.2 0.4 0.6 0.8 1.0 1.2; do
+  i=again-${pause/./}
+  etcd "$i" 1 free >/dev/null
+  ready "$i" 1 200
+  ctl --endpoints="http://$i-client.$NS.svc:2379" put mark before >/dev/null
+  k delete etcd "$i" --timeout=3m >/dev/null
+  k wait pod "$i-0" --for=delete --timeout=3m >/dev/null 2>&1
+  etcd "$i" 1 free >/dev/null
+  until k get statefulset "$i" >/dev/null 2>&1; do sleep 0.05; done
+  sleep "$pause"
   t0=$(date +%s)
-  grown "again-$i" >/dev/null
-  ready "again-$i" 3 400
-  say "  again-$i: $(after "again-$i" "$t0")"
-  objects "again-$i"
-  kept "again-$i" "again-$i"
-  cluster "again-$i"
-  gone "again-$i"
+  grown "$i" >/dev/null
+  ready "$i" 3 400
+  say "  $i, $pause s after the StatefulSet: $(after "$i" "$t0")"
+  objects "$i"
+  kept "$i" "$i"
+  config "$i" "$i"
+  cluster "$i"
+  gone "$i"
 done
 
 say "an Etcd is created again with three members over the volume of its one member, seconds from its creation"
@@ -210,9 +248,10 @@ ready over 3 400
 say "  over: $(after over "$(born over)")"
 objects over
 kept over over
+config over over
 cluster over
 gone over
 
 kubectl --context kind-ebr -n druid logs deploy/etcd-druid --timestamps >"$OUT/etcd-druid.log" 2>&1
 say "what the sidecars said"
-grep -h -o 'msg="[^"]*\(bootstrapping\|scale-up\|learner\|has a holder\|revision\|is ready\|been started\|WAL is present\|cluster state is\)[^"]*"' "$OUT"/*.log | sort | uniq -c | sort -rn | head -40 | tee -a "$OUT/result.txt"
+grep -h -o 'msg="[^"]*\(bootstrapping\|scale-up\|learner\|has a holder\|scheduled\|is ready\|been started\|WAL is present\|cluster state is\)[^"]*"' "$OUT"/*.log | sort | uniq -c | sort -rn | head -40 | tee -a "$OUT/result.txt"

@@ -20,8 +20,8 @@ jobs:
             ref: ""
           - name: first-version
             ref: 5ec7902e643dbd9970bf9599cce8c7f5e46d9276
-          - name: corrected
-            ref: a59eb7bc05b56255288336a1389bf12a8589d665
+          - name: without-pods-times
+            ref: 8bdd3843ad098a25cef39dec72e5cf6e31123daa
     env:
       DRUID: v0.39.2
     steps:
