@@ -264,7 +264,11 @@ auto-compaction-retention: 30m` + prefixLine
 
 		// newCluster returns an etcd cluster whose members have never been started.
 		newCluster := func(memberNamePrefix string) *cluster {
-			c := &cluster{config: "member-name-prefix: " + memberNamePrefix + "\ninitial-cluster: "}
+			c := &cluster{config: "member-name-prefix: " + memberNamePrefix + `
+advertise-client-urls:
+  ` + miscellaneous.ComputeMemberName(memberNamePrefix, podName) + `:
+    - http://` + etcd.Clients[0].Addr().String() + `
+initial-cluster: `}
 			for i := range 3 {
 				name := fmt.Sprintf("etcd-test-%d", i)
 				memberName := miscellaneous.ComputeMemberName(memberNamePrefix, name)
