@@ -200,6 +200,7 @@ func TestGetClusterState(t *testing.T) {
 		clusterSize    int
 		learnerPresent bool
 		bootstrapping  bool
+		walDirPresent  bool
 		walPresent     bool
 		noClientSet    bool
 	}{
@@ -237,8 +238,16 @@ func TestGetClusterState(t *testing.T) {
 			name:           "multi-node with a WAL returns new without checking for a learner",
 			clusterSize:    3,
 			learnerPresent: true,
+			walDirPresent:  true,
 			walPresent:     true,
 			expectedState:  miscellaneous.ClusterStateNew,
+		},
+		{
+			name:           "multi-node with an empty WAL directory checks for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			walDirPresent:  true,
+			expectedState:  miscellaneous.ClusterStateExisting,
 		},
 		{
 			name:           "multi-node that is bootstrapping returns new without checking for a learner",
@@ -262,11 +271,13 @@ func TestGetClusterState(t *testing.T) {
 			h := &HTTPHandler{Logger: logrus.New().WithField("suite", "cluster state")}
 			m := &fakeLearnerChecker{learnerPresent: tt.learnerPresent, bootstrapping: tt.bootstrapping, err: tt.learnerErr}
 			dataDir := t.TempDir()
-			if tt.walPresent {
-				walDir := etcdutil.WALDir(dataDir)
+			walDir := etcdutil.WALDir(dataDir)
+			if tt.walDirPresent {
 				if err := os.MkdirAll(walDir, 0700); err != nil {
 					t.Fatalf("create WAL directory: %v", err)
 				}
+			}
+			if tt.walPresent {
 				if err := os.WriteFile(filepath.Join(walDir, "0000000000000000-0000000000000000.wal"), nil, 0600); err != nil {
 					t.Fatalf("write WAL: %v", err)
 				}

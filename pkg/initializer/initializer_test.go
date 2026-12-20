@@ -127,8 +127,7 @@ current-context: test
 		return peerURLs
 	}
 
-	initialize := func(memberName, initialCluster string, serviceEndpoints ...string) error {
-		dir := GinkgoT().TempDir()
+	initialize := func(dir, memberName, initialCluster string, serviceEndpoints ...string) error {
 		configFile := filepath.Join(dir, "etcd.conf.yaml")
 		Expect(os.WriteFile(configFile, []byte(`initial-cluster: `+initialCluster+`
 initial-advertise-peer-urls:
@@ -157,7 +156,7 @@ initial-advertise-peer-urls:
 			newLease("etcd-test-2", created, nil),
 		)
 
-		Expect(initialize("etcd-test-1", initialCluster, "http://"+etcd.Clients[0].Addr().String())).To(Succeed())
+		Expect(initialize(GinkgoT().TempDir(), "etcd-test-1", initialCluster, "http://"+etcd.Clients[0].Addr().String())).To(Succeed())
 		Expect(learnerPeerURLs(etcd)).To(ConsistOf("http://etcd-test-1:2380"))
 	})
 
@@ -171,12 +170,12 @@ initial-advertise-peer-urls:
 		clientService := httptest.NewServer(http.NotFoundHandler())
 		clientService.Close()
 
-		Expect(initialize("etcd-test-0", initialCluster+",source-0=http://source-0:2380",
+		Expect(initialize(GinkgoT().TempDir(), "etcd-test-0", initialCluster+",source-0=http://source-0:2380",
 			clientService.URL, "http://"+sourceEtcd.Clients[0].Addr().String())).To(Succeed())
 		Expect(learnerPeerURLs(sourceEtcd)).To(ConsistOf("http://etcd-test-0:2380"))
 	})
 
-	It("should not connect to the cluster when its members are started for the first time", func() {
+	It("should validate the data directory without connecting to the cluster when its members are started for the first time", func() {
 		startKubernetesAPI(
 			newLease("etcd-test-0", created, nil),
 			newLease("etcd-test-1", created, nil),
@@ -193,7 +192,9 @@ initial-advertise-peer-urls:
 		DeferCleanup(clientService.Close)
 
 		for _, memberName := range []string{"etcd-test-0", "etcd-test-1", "etcd-test-2"} {
-			Expect(initialize(memberName, initialCluster, clientService.URL)).To(Succeed())
+			dir := GinkgoT().TempDir()
+			Expect(initialize(dir, memberName, initialCluster, clientService.URL)).To(Succeed())
+			Expect(filepath.Join(dir, "safe_guard")).To(BeAnExistingFile())
 		}
 		Expect(connections.Load()).To(BeZero())
 	})

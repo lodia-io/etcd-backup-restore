@@ -80,7 +80,7 @@ func (e *EtcdInitializer) Initialize(mode validator.Mode) error {
 			}
 		}
 
-		// check heartbeat of etcd member, unless none of the members has been started yet
+		// check heartbeat of etcd member, unless the etcd cluster is bootstrapping
 		if m.IsClusterBootstrapping(ctx, clientSet) {
 			logger.Info("etcd cluster is found to be bootstrapping")
 			logger.Info("skipping the member heartbeat check and the scale-up check")

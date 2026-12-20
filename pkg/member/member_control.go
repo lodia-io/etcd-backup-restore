@@ -44,10 +44,10 @@ const (
 	// EtcdTimeout is timeout for etcd operations
 	EtcdTimeout = 5 * time.Second
 
-	// KubernetesTimeout is timeout for all Kubernetes reads of one check on the etcd members
-	KubernetesTimeout = 5 * time.Second
+	// kubernetesTimeout is timeout for all Kubernetes reads of one check on the etcd members
+	kubernetesTimeout = 5 * time.Second
 
-	// maxMemberLeaseCreationGap is the longest time between the creation of the first and the last member lease of a new etcd cluster.
+	// maxMemberLeaseCreationGap is the longest time that may lie between the creation of the first and the last member lease of a bootstrapping etcd cluster.
 	// etcd-druid creates these leases together, and the lease of a member that is added by a scale-up only later.
 	// Creation timestamps have whole seconds, so even leases that are created together can be one second apart.
 	maxMemberLeaseCreationGap = time.Second
@@ -72,7 +72,7 @@ type Control interface {
 	// WasMemberInCluster checks whether current members was part of the etcd cluster or not.
 	WasMemberInCluster(context.Context, client.Client) bool
 
-	// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. none of its members has been started before.
+	// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members are started together and for the first time since their leases were created.
 	IsClusterBootstrapping(context.Context, client.Client) bool
 
 	// WasPermanentlyRemoved reports whether this member was explicitly removed
@@ -441,10 +441,11 @@ func (m *memberControl) WasMemberInCluster(ctx context.Context, clientSet client
 	return memberLease.Spec.HolderIdentity != nil
 }
 
-// wasMemberInStoppedCluster checks whether etcd member was part of etcd cluster while none of the members is ready,
-// so that asking the cluster for its members can only time out.
+// wasMemberInStoppedCluster checks whether etcd member was part of etcd cluster while no member is ready, apart from terminating ones.
+// The holder of the member's lease decides then. Without this check it decides as well, once the probes of the etcd cluster have timed out,
+// unless a member answers them in the meantime.
 func (m *memberControl) wasMemberInStoppedCluster(ctx context.Context, clientSet client.Client) bool {
-	ctx, cancel := context.WithTimeout(ctx, KubernetesTimeout)
+	ctx, cancel := context.WithTimeout(ctx, kubernetesTimeout)
 	defer cancel()
 
 	members, err := m.getInitialClusterMembers()
@@ -469,24 +470,23 @@ func (m *memberControl) wasMemberInStoppedCluster(ctx context.Context, clientSet
 			m.logger.Errorf("couldn't fetch the pod of member %s while checking if the etcd cluster is stopped: %v", memberName, err)
 			return false
 		}
-		// a pod that is still ready while it terminates does not count: the probes of the etcd cluster would time out once it is gone,
-		// and then the holder of the lease decides as well, only later.
+		// a ready pod that is terminating does not count: it may be gone before it answers the probes.
 		if isPodReady(pod) && pod.DeletionTimestamp == nil {
 			m.logger.Infof("member %s is ready, the etcd cluster can be asked for its members", memberName)
 			return false
 		}
 	}
 
-	m.logger.Infof("lease of member %s has a holder and no member of the etcd cluster is ready", m.memberName)
+	m.logger.Infof("lease of member %s has a holder and no member of the etcd cluster is ready, apart from terminating ones", m.memberName)
 	return true
 }
 
-// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. none of its members has been started before.
-// It returns false on every doubt: a member that takes an existing etcd cluster for a new one starts a second cluster beside it.
+// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members are started together and for the first time since their leases were created.
+// It returns false on every doubt: members that take an existing etcd cluster for a new one can start a second cluster beside it.
 func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet client.Client) bool {
 	m.logger.Info("Checking whether etcd cluster is bootstrapping")
 
-	ctx, cancel := context.WithTimeout(ctx, KubernetesTimeout)
+	ctx, cancel := context.WithTimeout(ctx, kubernetesTimeout)
 	defer cancel()
 
 	members, err := m.getInitialClusterMembers()
@@ -523,9 +523,9 @@ func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet cl
 			return false
 		}
 		// the lease gets its holder only some time after the member has become ready.
-		// a ready pod that is terminating counts as well, since no pod terminates while an etcd cluster is bootstrapping.
+		// a ready pod that is terminating counts as well, since its member has been started too.
 		if isPodReady(pod) {
-			m.logger.Infof("member %s is ready, the etcd cluster is running already", memberName)
+			m.logger.Infof("member %s is ready, so it has been started before", memberName)
 			return false
 		}
 		if newestPod == nil || newestPod.CreationTimestamp.Before(&pod.CreationTimestamp) {
@@ -540,7 +540,7 @@ func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet cl
 	}
 
 	if gap := newestLease.CreationTimestamp.Sub(oldestLease.CreationTimestamp.Time); gap > maxMemberLeaseCreationGap {
-		m.logger.Infof("lease of member %s was created %s after the lease of member %s, the etcd cluster has been scaled up", newestLease.Name, gap, oldestLease.Name)
+		m.logger.Infof("lease of member %s was created %s after the lease of member %s, the etcd cluster may have been scaled up", newestLease.Name, gap, oldestLease.Name)
 		return false
 	}
 
@@ -551,7 +551,7 @@ func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet cl
 		return false
 	}
 
-	m.logger.Info("None of the members of the etcd cluster has been started before")
+	m.logger.Info("The members of the etcd cluster are started together and for the first time since their leases were created")
 	return true
 }
 
