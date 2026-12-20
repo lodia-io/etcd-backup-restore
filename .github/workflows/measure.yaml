@@ -16,9 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: upstream
-          - name: without-guard
-            ref: 2a30df9927ac4ca3234f871ec57b8ed5afdb8135
+          - name: final
+            ref: 4c5bf435c1d9ef6506f6ac74293662a42deaea3e
     env:
       DRUID: v0.39.2
     steps:
