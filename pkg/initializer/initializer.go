@@ -227,6 +227,11 @@ func (e *EtcdInitializer) restoreCorruptData() (bool, error) {
 		logger.Infof("No snapshot found. Will remove the data directory.")
 		return e.restoreWithEmptySnapstore()
 	}
+	if e.Validator.OriginalClusterSize > 1 {
+		// The validation found no snapshot or could not list the bucket, so another member may have taken this one since.
+		// Restoring it here could start a second etcd cluster beside the running one.
+		return false, fmt.Errorf("won't restore a member of a multi-node etcd cluster from a snapshot that was not found during validation")
+	}
 
 	tempRestoreOptions.BaseSnapshot = baseSnap
 	tempRestoreOptions.DeltaSnapList = deltaSnapList
