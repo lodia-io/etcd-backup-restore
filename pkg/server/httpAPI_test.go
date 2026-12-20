@@ -11,23 +11,32 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gardener/etcd-backup-restore/pkg/etcdutil"
 	"github.com/gardener/etcd-backup-restore/pkg/miscellaneous"
 
 	"github.com/sirupsen/logrus"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // fakeLearnerChecker is a test double for learnerChecker.
 type fakeLearnerChecker struct {
 	err            error
 	learnerPresent bool
+	bootstrapping  bool
 }
 
 func (f *fakeLearnerChecker) IsLearnerPresent(_ context.Context) (bool, error) {
 	return f.learnerPresent, f.err
+}
+
+func (f *fakeLearnerChecker) IsClusterBootstrapping(_ context.Context, _ client.Client) bool {
+	return f.bootstrapping
 }
 
 // fakeMemberLister is a test double for memberLister.
@@ -190,6 +199,10 @@ func TestGetClusterState(t *testing.T) {
 		expectedState  string
 		clusterSize    int
 		learnerPresent bool
+		bootstrapping  bool
+		walDirPresent  bool
+		walPresent     bool
+		noClientSet    bool
 	}{
 		{
 			name:          "single node always returns new",
@@ -221,13 +234,59 @@ func TestGetClusterState(t *testing.T) {
 			learnerErr:     errors.New("etcd connection refused"),
 			expectedState:  miscellaneous.ClusterStateNew,
 		},
+		{
+			name:           "multi-node with a WAL returns new without checking for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			walDirPresent:  true,
+			walPresent:     true,
+			expectedState:  miscellaneous.ClusterStateNew,
+		},
+		{
+			name:           "multi-node with an empty WAL directory checks for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			walDirPresent:  true,
+			expectedState:  miscellaneous.ClusterStateExisting,
+		},
+		{
+			name:           "multi-node that is bootstrapping returns new without checking for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			bootstrapping:  true,
+			expectedState:  miscellaneous.ClusterStateNew,
+		},
+		{
+			name:           "multi-node without a client set checks for a learner",
+			clusterSize:    3,
+			learnerPresent: true,
+			bootstrapping:  true,
+			noClientSet:    true,
+			expectedState:  miscellaneous.ClusterStateExisting,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := &HTTPHandler{Logger: logrus.New().WithField("suite", "cluster state")}
-			m := &fakeLearnerChecker{learnerPresent: tt.learnerPresent, err: tt.learnerErr}
-			state := h.getClusterState(context.Background(), tt.clusterSize, m)
+			m := &fakeLearnerChecker{learnerPresent: tt.learnerPresent, bootstrapping: tt.bootstrapping, err: tt.learnerErr}
+			dataDir := t.TempDir()
+			walDir := etcdutil.WALDir(dataDir)
+			if tt.walDirPresent {
+				if err := os.MkdirAll(walDir, 0700); err != nil {
+					t.Fatalf("create WAL directory: %v", err)
+				}
+			}
+			if tt.walPresent {
+				if err := os.WriteFile(filepath.Join(walDir, "0000000000000000-0000000000000000.wal"), nil, 0600); err != nil {
+					t.Fatalf("write WAL: %v", err)
+				}
+			}
+			var clientSet client.Client
+			if !tt.noClientSet {
+				clientSet = fake.NewClientBuilder().Build()
+			}
+			state := h.getClusterState(context.Background(), tt.clusterSize, dataDir, m, clientSet)
 			if state != tt.expectedState {
 				t.Errorf("expected state %q, got %q", tt.expectedState, state)
 			}

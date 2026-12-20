@@ -6,12 +6,17 @@ package member_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"github.com/gardener/etcd-backup-restore/pkg/member"
+	"github.com/gardener/etcd-backup-restore/pkg/miscellaneous"
 	mockfactory "github.com/gardener/etcd-backup-restore/pkg/mock/etcdutil/client"
 	brtypes "github.com/gardener/etcd-backup-restore/pkg/types"
 
@@ -19,8 +24,13 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/mock/gomock"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -240,6 +250,204 @@ auto-compaction-retention: 30m` + prefixLine
 				Expect(err).ShouldNot(HaveOccurred())
 			})
 		})
+	})
+
+	Describe("Checking the leases and the pods of the members of a multi-node etcd cluster", func() {
+		type cluster struct {
+			unreadable client.Object
+			podName    string
+			config     string
+			leases     []*coordinationv1.Lease
+			pods       []*corev1.Pod
+		}
+
+		created := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+		// newCluster returns an etcd cluster whose members have never been started.
+		newCluster := func(memberNamePrefix string) *cluster {
+			c := &cluster{podName: "etcd-test-1", config: "member-name-prefix: " + memberNamePrefix + `
+advertise-client-urls:
+  ` + miscellaneous.ComputeMemberName(memberNamePrefix, podName) + `:
+    - http://` + etcd.Clients[0].Addr().String() + `
+initial-cluster: `}
+			for i := range 3 {
+				name := fmt.Sprintf("etcd-test-%d", i)
+				memberName := miscellaneous.ComputeMemberName(memberNamePrefix, name)
+				c.config += memberName + "=http://" + memberName + ":2380,"
+				c.leases = append(c.leases, &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{Name: memberName, Namespace: podNamespace, CreationTimestamp: metav1.NewTime(created)},
+				})
+				c.pods = append(c.pods, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: podNamespace, CreationTimestamp: metav1.NewTime(created)},
+					Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+						Type:               corev1.PodScheduled,
+						Status:             corev1.ConditionTrue,
+						LastTransitionTime: metav1.NewTime(created.Add(time.Duration(2*(i+1)) * time.Second)),
+					}}},
+				})
+			}
+			return c
+		}
+
+		newClientSet := func(c *cluster) client.Client {
+			builder := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, clientSet client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if c.unreadable != nil && reflect.TypeOf(obj) == reflect.TypeOf(c.unreadable) && key.Name == c.unreadable.GetName() {
+						return errors.New("test error")
+					}
+					return clientSet.Get(ctx, key, obj, opts...)
+				},
+			})
+			for _, lease := range c.leases {
+				builder.WithObjects(lease)
+			}
+			for _, pod := range c.pods {
+				builder.WithObjects(pod)
+			}
+			return builder.Build()
+		}
+
+		newMemberControl := func(c *cluster) member.Control {
+			configFile := filepath.Join(GinkgoT().TempDir(), "etcd.conf.yaml")
+			Expect(os.WriteFile(configFile, []byte(c.config), 0600)).To(Succeed())
+			os.Setenv("ETCD_CONF", configFile)
+			os.Setenv("POD_NAME", c.podName)
+			return member.NewMemberControl(etcdConnectionConfig)
+		}
+
+		setReady := func(pod *corev1.Pod) {
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+		}
+
+		setTerminating := func(pod *corev1.Pod) {
+			pod.DeletionTimestamp = ptr.To(metav1.NewTime(created))
+			pod.Finalizers = []string{"test/finalizer"}
+		}
+
+		DescribeTable("IsClusterBootstrapping",
+			func(change func(*cluster), expected bool) {
+				c := newCluster("")
+				change(c)
+				Expect(newMemberControl(c).IsClusterBootstrapping(testCtx, newClientSet(c))).To(Equal(expected))
+			},
+			Entry("no member has been started", func(_ *cluster) {}, true),
+			Entry("no member has been started and the members have a name prefix", func(c *cluster) {
+				*c = *newCluster("test")
+			}, true),
+			Entry("the leases were created 1 second apart", func(c *cluster) {
+				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(time.Second))
+			}, true),
+			Entry("the first and the last lease were created 2 seconds apart", func(c *cluster) {
+				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(time.Second))
+				c.leases[2].CreationTimestamp = metav1.NewTime(created.Add(2 * time.Second))
+			}, false),
+			Entry("the other leases were created 1 second before and 1 second after the lease of the member", func(c *cluster) {
+				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(-time.Second))
+				c.leases[2].CreationTimestamp = metav1.NewTime(created.Add(time.Second))
+			}, false),
+			Entry("a pod has not been scheduled yet", func(c *cluster) {
+				c.pods[0].Status.Conditions[0].Status = corev1.ConditionFalse
+				c.pods[0].Status.Conditions[0].LastTransitionTime = metav1.NewTime(created)
+			}, true),
+			Entry("the last pod was created after a pod had been scheduled", func(c *cluster) {
+				c.pods[2].CreationTimestamp = metav1.NewTime(created.Add(3 * time.Second))
+			}, false),
+			Entry("the last pod was created in the second in which a pod was scheduled", func(c *cluster) {
+				c.pods[2].CreationTimestamp = metav1.NewTime(created.Add(2 * time.Second))
+			}, false),
+			Entry("a lease has a holder", func(c *cluster) {
+				c.leases[0].Spec.HolderIdentity = ptr.To("abcdef:c1c1:Leader")
+			}, false),
+			Entry("the lease of the member has a holder", func(c *cluster) {
+				c.leases[1].Spec.HolderIdentity = ptr.To("abcdef:c1c1:Member")
+			}, false),
+			Entry("a lease is missing", func(c *cluster) {
+				c.leases = c.leases[1:]
+			}, false),
+			Entry("a lease cannot be read", func(c *cluster) {
+				c.unreadable = c.leases[0]
+			}, false),
+			Entry("a pod is ready", func(c *cluster) {
+				setReady(c.pods[0])
+			}, false),
+			Entry("a pod is ready and terminating", func(c *cluster) {
+				setReady(c.pods[0])
+				setTerminating(c.pods[0])
+			}, false),
+			Entry("a pod is missing", func(c *cluster) {
+				c.pods = c.pods[1:]
+			}, false),
+			Entry("a pod cannot be read", func(c *cluster) {
+				c.unreadable = c.pods[0]
+			}, false),
+			Entry("the initial cluster has a member of another cluster", func(c *cluster) {
+				c.config += "source-0=http://source-0:2380"
+			}, false),
+			Entry("the initial cluster does not name the member", func(c *cluster) {
+				c.config = "initial-cluster: etcd-test-0=http://etcd-test-0:2380"
+			}, false),
+			Entry("the etcd config file has no initial cluster", func(c *cluster) {
+				c.config = "name: etcd-test-1"
+			}, false),
+			Entry("the initial cluster is empty", func(c *cluster) {
+				c.config = `initial-cluster: ""`
+			}, false),
+			Entry("the members are listed in the endpoints file", func(_ *cluster) {
+				GinkgoT().Setenv(miscellaneous.EndpointsEnvVar, "endpoints")
+			}, false),
+		)
+
+		DescribeTable("should not wait for a Kubernetes API that does not answer",
+			func(check func(member.Control, context.Context, client.Client) bool, expected bool) {
+				stop := make(chan struct{})
+				server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { <-stop }))
+				DeferCleanup(func() {
+					close(stop)
+					server.Close()
+				})
+				clientSet, err := client.New(&rest.Config{Host: server.URL}, client.Options{})
+				Expect(err).ShouldNot(HaveOccurred())
+				c := newCluster("")
+				c.podName = "etcd-test-0"
+				m := newMemberControl(c)
+
+				result := make(chan bool, 1)
+				go func() { result <- check(m, testCtx, clientSet) }()
+				Eventually(result, 10*time.Second).Should(Receive(Equal(expected)))
+			},
+			Entry("IsClusterBootstrapping", member.Control.IsClusterBootstrapping, false),
+			Entry("WasMemberInCluster, with a running etcd cluster that lists the member", member.Control.WasMemberInCluster, true),
+		)
+
+		DescribeTable("WasMemberInCluster, with a running etcd cluster that lists only etcd-test-0",
+			func(change func(*cluster), expected bool) {
+				c := newCluster("")
+				c.leases[1].Spec.HolderIdentity = ptr.To("abcdef:c1c1:Member")
+				change(c)
+				Expect(newMemberControl(c).WasMemberInCluster(testCtx, newClientSet(c))).To(Equal(expected))
+			},
+			Entry("no pod is ready", func(_ *cluster) {}, true),
+			Entry("the only ready pod is terminating", func(c *cluster) {
+				setReady(c.pods[0])
+				setTerminating(c.pods[0])
+			}, true),
+			Entry("a pod is ready", func(c *cluster) {
+				setReady(c.pods[0])
+			}, false),
+			Entry("a pod is missing", func(c *cluster) {
+				c.pods = c.pods[1:]
+			}, false),
+			Entry("the lease of the member has no holder", func(c *cluster) {
+				c.leases[1].Spec.HolderIdentity = nil
+			}, false),
+			Entry("the lease of the member cannot be read", func(c *cluster) {
+				c.unreadable = c.leases[1]
+			}, false),
+			Entry("the member is listed, its lease has no holder and a pod is ready", func(c *cluster) {
+				c.podName = "etcd-test-0"
+				setReady(c.pods[1])
+			}, true),
+		)
 	})
 
 	Describe("Checking whether the member was permanently removed", func() {

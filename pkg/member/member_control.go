@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	utilError "github.com/gardener/etcd-backup-restore/pkg/errors"
@@ -23,8 +25,11 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"go.etcd.io/etcd/client/pkg/v3/types"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	v1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -38,6 +43,14 @@ const (
 
 	// EtcdTimeout is timeout for etcd operations
 	EtcdTimeout = 5 * time.Second
+
+	// kubernetesTimeout is timeout for all Kubernetes reads of one check on the etcd members
+	kubernetesTimeout = 5 * time.Second
+
+	// maxMemberLeaseCreationGap is the longest time that may lie between the creation of the first and the last member lease of a bootstrapping etcd cluster.
+	// etcd-druid creates these leases together, and the lease of a member that is added by a scale-up only later.
+	// Creation timestamps have whole seconds, so even leases that are created together can be one second apart.
+	maxMemberLeaseCreationGap = time.Second
 )
 
 var (
@@ -58,6 +71,9 @@ type Control interface {
 
 	// WasMemberInCluster checks whether current members was part of the etcd cluster or not.
 	WasMemberInCluster(context.Context, client.Client) bool
+
+	// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members were created together and none of them is ready or has sent a heartbeat.
+	IsClusterBootstrapping(context.Context, client.Client) bool
 
 	// WasPermanentlyRemoved reports whether this member was explicitly removed
 	// from the cluster during a prior scale-in. Returns ErrMembershipCheckFailed
@@ -90,6 +106,7 @@ type memberControl struct {
 	logger        logrus.Entry
 	podName       string
 	memberName    string
+	namePrefix    string
 	configFile    string
 	podNamespace  string
 }
@@ -125,6 +142,7 @@ func NewMemberControl(etcdConnConfig *brtypes.EtcdConnectionConfig) Control {
 		clientFactory: clientFactory,
 		logger:        *logger,
 		memberName:    memberName,
+		namePrefix:    memberNamePrefix,
 		configFile:    configFile,
 		podNamespace:  podNamespace,
 	}
@@ -400,6 +418,10 @@ func (m *memberControl) ListMembers(ctx context.Context) ([]*etcdserverpb.Member
 
 // WasMemberInCluster checks whether etcd member was part of etcd cluster.
 func (m *memberControl) WasMemberInCluster(ctx context.Context, clientSet client.Client) bool {
+	if m.wasMemberInStoppedCluster(ctx, clientSet) {
+		return true
+	}
+
 	etcdMemberPresent, err := m.IsMemberInCluster(ctx)
 	if err == nil {
 		return etcdMemberPresent
@@ -417,6 +439,173 @@ func (m *memberControl) WasMemberInCluster(ctx context.Context, clientSet client
 	}
 
 	return memberLease.Spec.HolderIdentity != nil
+}
+
+// wasMemberInStoppedCluster checks whether etcd member was part of etcd cluster while no member is ready, apart from terminating ones.
+// The holder of the member's lease decides then. Without this check it decides as well, once the probes of the etcd cluster have timed out,
+// unless a member answers them in the meantime.
+func (m *memberControl) wasMemberInStoppedCluster(ctx context.Context, clientSet client.Client) bool {
+	ctx, cancel := context.WithTimeout(ctx, kubernetesTimeout)
+	defer cancel()
+
+	members, err := m.getInitialClusterMembers()
+	if err != nil {
+		m.logger.Warnf("unable to determine the members of the etcd cluster: %v", err)
+		return false
+	}
+
+	memberLease := &v1.Lease{}
+	if err := m.getObject(ctx, clientSet, m.memberName, memberLease); err != nil {
+		m.logger.Errorf("couldn't fetch member lease while checking if the etcd cluster is stopped: %v", err)
+		return false
+	}
+	if memberLease.Spec.HolderIdentity == nil {
+		m.logger.Infof("lease of member %s has no holder", m.memberName)
+		return false
+	}
+
+	for memberName := range members {
+		pod, err := m.getMemberPod(ctx, clientSet, memberName)
+		if err != nil {
+			m.logger.Errorf("couldn't fetch the pod of member %s while checking if the etcd cluster is stopped: %v", memberName, err)
+			return false
+		}
+		// a ready pod that is terminating does not count: it may be gone before it answers the probes.
+		if isPodReady(pod) && pod.DeletionTimestamp == nil {
+			m.logger.Infof("member %s is ready, the etcd cluster can be asked for its members", memberName)
+			return false
+		}
+	}
+
+	m.logger.Infof("lease of member %s has a holder and no member of the etcd cluster is ready, apart from terminating ones", m.memberName)
+	return true
+}
+
+// IsClusterBootstrapping checks whether the etcd cluster is bootstrapping, i.e. its members were created together and none of them is ready or has sent a heartbeat.
+// It returns false on every doubt: members that take an existing etcd cluster for a new one can start a second cluster beside it.
+func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet client.Client) bool {
+	m.logger.Info("Checking whether etcd cluster is bootstrapping")
+
+	ctx, cancel := context.WithTimeout(ctx, kubernetesTimeout)
+	defer cancel()
+
+	members, err := m.getInitialClusterMembers()
+	if err != nil {
+		m.logger.Warnf("unable to determine the members of the etcd cluster: %v", err)
+		return false
+	}
+
+	var (
+		oldestLease, newestLease *v1.Lease
+		newestPod                *corev1.Pod
+		firstScheduled           *metav1.Time
+	)
+	for memberName := range members {
+		memberLease := &v1.Lease{}
+		if err := m.getObject(ctx, clientSet, memberName, memberLease); err != nil {
+			m.logger.Errorf("couldn't fetch the lease of member %s while checking if the etcd cluster is bootstrapping: %v", memberName, err)
+			return false
+		}
+		if memberLease.Spec.HolderIdentity != nil {
+			m.logger.Infof("lease of member %s has a holder, the member has been started before", memberName)
+			return false
+		}
+		if oldestLease == nil || memberLease.CreationTimestamp.Before(&oldestLease.CreationTimestamp) {
+			oldestLease = memberLease
+		}
+		if newestLease == nil || newestLease.CreationTimestamp.Before(&memberLease.CreationTimestamp) {
+			newestLease = memberLease
+		}
+
+		pod, err := m.getMemberPod(ctx, clientSet, memberName)
+		if err != nil {
+			m.logger.Errorf("couldn't fetch the pod of member %s while checking if the etcd cluster is bootstrapping: %v", memberName, err)
+			return false
+		}
+		// the lease gets its holder only some time after the member has become ready.
+		// a ready pod that is terminating counts as well, since its member has been started too.
+		if isPodReady(pod) {
+			m.logger.Infof("member %s is ready, so it has been started before", memberName)
+			return false
+		}
+		if newestPod == nil || newestPod.CreationTimestamp.Before(&pod.CreationTimestamp) {
+			newestPod = pod
+		}
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionTrue &&
+				(firstScheduled == nil || condition.LastTransitionTime.Before(firstScheduled)) {
+				firstScheduled = &condition.LastTransitionTime
+			}
+		}
+	}
+
+	if gap := newestLease.CreationTimestamp.Sub(oldestLease.CreationTimestamp.Time); gap > maxMemberLeaseCreationGap {
+		m.logger.Infof("lease of member %s was created %s after the lease of member %s, the etcd cluster may have been scaled up", newestLease.Name, gap, oldestLease.Name)
+		return false
+	}
+
+	// a pod reads the etcd config only once it is on a node, and with etcd-druid the last pod is created only after the config names all members.
+	// so a pod that was scheduled before the last pod was created, or in the same second, may have read a config with fewer members.
+	if !newestPod.CreationTimestamp.Before(firstScheduled) {
+		m.logger.Infof("pod %s was not created before the first pod was scheduled, the etcd cluster may have been scaled up", newestPod.Name)
+		return false
+	}
+
+	m.logger.Info("The etcd cluster is bootstrapping, i.e. its members were created together and none of them is ready or has sent a heartbeat")
+	return true
+}
+
+// getInitialClusterMembers returns the members of the etcd cluster that `initial-cluster` in the etcd config file names.
+func (m *memberControl) getInitialClusterMembers() (types.URLsMap, error) {
+	if miscellaneous.EndpointsFileConfigured() {
+		return nil, errors.New("the endpoints file lists the members, not the etcd config file")
+	}
+
+	config, err := miscellaneous.ReadConfigFileAsMap(m.configFile)
+	if err != nil {
+		return nil, err
+	}
+	members, err := types.NewURLsMap(fmt.Sprint(config["initial-cluster"]))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse initial-cluster in etcd config file %q: %w", m.configFile, err)
+	}
+	if _, ok := members[m.memberName]; !ok {
+		return nil, fmt.Errorf("initial-cluster in etcd config file %q does not name member %s", m.configFile, m.memberName)
+	}
+	return members, nil
+}
+
+// getMemberPod fetches the pod of the etcd member with the given name.
+func (m *memberControl) getMemberPod(ctx context.Context, clientSet client.Client, memberName string) (*corev1.Pod, error) {
+	pod := &corev1.Pod{}
+	podName := strings.TrimPrefix(memberName, miscellaneous.ComputeMemberName(m.namePrefix, ""))
+	if err := m.getObject(ctx, clientSet, podName, pod); err != nil {
+		return nil, err
+	}
+	return pod, nil
+}
+
+// getObject fetches an object from the namespace of the pod and gives up when the context is done.
+// It does not wait for the client itself, whose first call discovers the API without regard to the context.
+func (m *memberControl) getObject(ctx context.Context, clientSet client.Client, name string, obj client.Object) error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- clientSet.Get(ctx, client.ObjectKey{Namespace: m.podNamespace, Name: name}, obj)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// isPodReady checks whether the condition `Ready` of the pod is true.
+func isPodReady(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Status.Conditions, func(condition corev1.PodCondition) bool {
+		return condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue
+	})
 }
 
 // WasPermanentlyRemoved checks whether this member was permanently removed from
