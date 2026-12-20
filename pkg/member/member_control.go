@@ -448,7 +448,7 @@ func (m *memberControl) wasMemberInStoppedCluster(ctx context.Context, clientSet
 
 	members, err := m.getInitialClusterMembers()
 	if err != nil {
-		m.logger.Errorf("unable to determine the members of the etcd cluster: %v", err)
+		m.logger.Warnf("unable to determine the members of the etcd cluster: %v", err)
 		return false
 	}
 
@@ -468,7 +468,8 @@ func (m *memberControl) wasMemberInStoppedCluster(ctx context.Context, clientSet
 			m.logger.Errorf("couldn't fetch the pod of member %s while checking if the etcd cluster is stopped: %v", memberName, err)
 			return false
 		}
-		// a terminating pod is no endpoint of the client service any more, even if it is still ready.
+		// a pod that is still ready while it terminates does not count: the probes of the etcd cluster would time out once it is gone,
+		// and then the holder of the lease decides as well, only later.
 		if isPodReady(pod) && pod.DeletionTimestamp == nil {
 			m.logger.Infof("member %s is ready, the etcd cluster can be asked for its members", memberName)
 			return false
@@ -489,7 +490,7 @@ func (m *memberControl) IsClusterBootstrapping(ctx context.Context, clientSet cl
 
 	members, err := m.getInitialClusterMembers()
 	if err != nil {
-		m.logger.Errorf("unable to determine the members of the etcd cluster: %v", err)
+		m.logger.Warnf("unable to determine the members of the etcd cluster: %v", err)
 		return false
 	}
 
