@@ -48,7 +48,8 @@ const (
 
 	// maxMemberLeaseCreationGap is the longest time between the creation of the first and the last member lease of a new etcd cluster.
 	// etcd-druid creates these leases together, and the lease of a member that is added by a scale-up only later.
-	maxMemberLeaseCreationGap = 2 * time.Second
+	// Creation timestamps have whole seconds, so even leases that are created together can be one second apart.
+	maxMemberLeaseCreationGap = time.Second
 )
 
 var (

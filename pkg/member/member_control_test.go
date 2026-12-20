@@ -322,12 +322,12 @@ auto-compaction-retention: 30m` + prefixLine
 			Entry("no member has been started and the members have a name prefix", func(c *cluster) {
 				*c = *newCluster("test")
 			}, true),
-			Entry("the leases were created 2 seconds apart", func(c *cluster) {
-				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(2 * time.Second))
+			Entry("the leases were created 1 second apart", func(c *cluster) {
+				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(time.Second))
 			}, true),
-			Entry("the first and the last lease were created 3 seconds apart", func(c *cluster) {
-				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(2 * time.Second))
-				c.leases[2].CreationTimestamp = metav1.NewTime(created.Add(3 * time.Second))
+			Entry("the first and the last lease were created 2 seconds apart", func(c *cluster) {
+				c.leases[0].CreationTimestamp = metav1.NewTime(created.Add(time.Second))
+				c.leases[2].CreationTimestamp = metav1.NewTime(created.Add(2 * time.Second))
 			}, false),
 			Entry("a lease has a holder", func(c *cluster) {
 				c.leases[0].Spec.HolderIdentity = ptr.To("abcdef:c1c1:Leader")
