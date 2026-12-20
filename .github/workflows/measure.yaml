@@ -1,0 +1,68 @@
+name: Fork on kind
+on:
+  push:
+    branches:
+      - x-fork-on-kind
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: upstream
+            ref: ""
+          - name: first-version
+            ref: 5ec7902e643dbd9970bf9599cce8c7f5e46d9276
+          - name: corrected
+            ref: a59eb7bc05b56255288336a1389bf12a8589d665
+    env:
+      DRUID: v0.39.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: run
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.ref != ''
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+          path: src
+      - name: The sidecar's image
+        env:
+          REF: ${{ matrix.ref }}
+        run: |
+          if [ -n "$REF" ]; then
+            docker build -f src/build/Dockerfile -t localhost/etcd-backup-restore:measured src
+            echo "IMAGE=localhost/etcd-backup-restore:measured" >> "$GITHUB_ENV"
+          else
+            docker pull europe-docker.pkg.dev/gardener-project/public/gardener/etcdbrctl:v0.45.3
+            echo "IMAGE=europe-docker.pkg.dev/gardener-project/public/gardener/etcdbrctl:v0.45.3" >> "$GITHUB_ENV"
+          fi
+      - name: A cluster of three workers with etcd-druid
+        run: |
+          printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n  - role: control-plane\n  - role: worker\n  - role: worker\n  - role: worker\n' > kind.yaml
+          kind create cluster --name ebr --config kind.yaml --wait 3m
+          kind load docker-image "$IMAGE" --name ebr
+          helm install etcd-druid oci://europe-docker.pkg.dev/gardener-project/releases/charts/gardener/etcd-druid --version "$DRUID" \
+            --namespace druid --create-namespace --wait --timeout 5m \
+            --set operatorConfig.controllers.etcd.enableEtcdSpecAutoReconcile=true
+          kubectl get nodes -o wide
+      - name: Measure
+        run: bash run/measure.sh "$IMAGE" "$PWD/out"
+      - name: Result
+        if: always()
+        run: cat out/result.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.name }}
+          path: out/
+          if-no-files-found: ignore
