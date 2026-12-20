@@ -89,9 +89,13 @@ kept() { # name step: the sidecars' logs
   members "$1" >"$OUT/$2.pods.json"
 }
 
-gone() { k delete etcd "$1" --wait=false >/dev/null; }
+gone() { # name: the Etcd and, once its pods are gone, its volumes
+  k delete etcd "$1" --wait=false >/dev/null
+  k get pvc -o name | grep "/$1-$1-[0-9]*$" | xargs -r kubectl --context kind-ebr -n "$NS" delete --wait=false >/dev/null
+}
 
 kubectl --context kind-ebr create namespace "$NS" >/dev/null
+until k get serviceaccount default >/dev/null 2>&1; do sleep 1; done
 k run ctl --image=gcr.io/etcd-development/etcd:v3.5.27 --command -- etcd --data-dir=/tmp/ctl >/dev/null
 k wait pod/ctl --for=condition=Ready --timeout=3m >/dev/null
 
