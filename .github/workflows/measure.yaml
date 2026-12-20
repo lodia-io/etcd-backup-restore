@@ -16,8 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: final
-            ref: 20417411af0e40a9d9f8a5b5a17770a2a84d8925
+          - name: upstream
+          - name: without-guard
+            ref: 2a30df9927ac4ca3234f871ec57b8ed5afdb8135
     env:
       DRUID: v0.39.2
     steps:
@@ -52,7 +53,7 @@ jobs:
             --set operatorConfig.controllers.etcd.enableEtcdSpecAutoReconcile=true
           kubectl get nodes -o wide
       - name: Measure
-        run: bash run/measure.sh "$IMAGE" "$PWD/out"
+        run: bash run/bucket.sh "$IMAGE" "$PWD/out"
       - name: Result
         if: always()
         run: cat out/result.txt | tee -a "$GITHUB_STEP_SUMMARY"

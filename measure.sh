@@ -36,6 +36,7 @@ spec:
       requests: {cpu: 50m, memory: 128Mi}
   backup:
     image: $IMAGE
+${STORE:-}
     resources:
       requests: {cpu: 23m, memory: 128Mi}
   sharedConfig: {}
