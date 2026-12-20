@@ -33,12 +33,12 @@ jobs:
         if: github.event_name == 'push'
         run: |
           upstream="$(cat VERSION)"
-          if [[ "${GITHUB_REF_NAME%-lodia.*}" != "$upstream" ]]; then
-            echo "VERSION says $upstream, the tag is $GITHUB_REF_NAME" >&2
+          if [[ ! "$GITHUB_REF_NAME" =~ ^"$upstream"-lodia\.[1-9][0-9]*$ ]]; then
+            echo "The tag is $GITHUB_REF_NAME, not $upstream-lodia.<number>" >&2
             exit 1
           fi
-          if ! git merge-base --is-ancestor "refs/tags/$upstream" HEAD; then
-            echo "$GITHUB_REF_NAME is not built on upstream's $upstream" >&2
+          if ! git merge-base --is-ancestor HEAD "refs/remotes/origin/lodia-$upstream"; then
+            echo "The commit of $GITHUB_REF_NAME is not on the branch lodia-$upstream" >&2
             exit 1
           fi
           echo "$GITHUB_REF_NAME" > VERSION
