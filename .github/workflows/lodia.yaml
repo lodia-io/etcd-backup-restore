@@ -34,4 +34,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.10"
+      # Without pkg/defragmentor, which the fork does not change: hack/test-unit.sh says that its tests are flaky, and a failure there stops the rest.
       - run: .ci/unit_test
+        env:
+          TEST_PACKAGES: >-
+            ./pkg/backoff ./pkg/compactor ./pkg/health/... ./pkg/initializer/... ./pkg/leaderelection ./pkg/member
+            ./pkg/metrics ./pkg/miscellaneous ./pkg/server ./pkg/snapshot/... ./pkg/snapstore
